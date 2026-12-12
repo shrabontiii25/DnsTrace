@@ -225,6 +225,28 @@ def run_sweep(records: list[DnsRecord], ground_truth: list[dict]) -> None:
         )
 
 
+
+def serialize_alerts(alerts: list[dict]) -> list[dict]:
+    """Convert internal alert dicts into JSON/CSV-ready records with ISO-8601 strings."""
+    serialized: list[dict] = []
+    for idx, alert in enumerate(alerts, start=1):
+        serialized.append(
+            {
+                "alert_id": f"ALT-{idx:03d}",
+                "type": alert["type"],
+                "entity": alert["entity"],
+                "start_time": alert["start_time"].strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "end_time": alert["end_time"].strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "query_count": alert.get("query_count", ""),
+                "avg_entropy": alert.get("avg_entropy", ""),
+                "beacon_count": alert.get("beacon_count", ""),
+                "mean_interval_sec": alert.get("mean_interval_sec", ""),
+                "jitter_cv": alert.get("jitter_cv", ""),
+            }
+        )
+    return serialized
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="DnsTrace DNS tunneling & C2 beaconing detector")
     parser.add_argument("--log", type=Path, default=Path("data/dns.log"), help="Input DNS log path")
