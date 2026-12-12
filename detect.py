@@ -1,4 +1,5 @@
 import argparse
+import json
 import math
 import time
 from collections import defaultdict, deque
@@ -111,7 +112,6 @@ def detect_c2_beaconing(
         if len(times) < min_beacons:
             continue
 
-        # Split into contiguous sessions whenever silence exceeds max_interval
         sessions: list[list[datetime]] = [[times[0]]]
         for ts in times[1:]:
             gap = (ts - sessions[-1][-1]).total_seconds()
@@ -149,12 +149,90 @@ def detect_c2_beaconing(
     return alerts
 
 
+def intervals_overlap(
+    a_start: datetime,
+    a_end: datetime,
+    b_start: datetime,
+    b_end: datetime,
+    tolerance_sec: int = 60,
+) -> bool:
+    tol = timedelta(seconds=tolerance_sec)
+    return (a_start - tol) <= b_end and (b_start - tol) <= a_end
+
+
+def evaluate(alerts: list[dict], ground_truth: list[dict]) -> dict:
+    """Match detected alerts against ground-truth incidents and compute metrics."""
+    matched_gt: set[int] = set()
+    tp = 0
+    fp = 0
+
+    for alert in alerts:
+        match_idx = None
+        for idx, gt in enumerate(ground_truth):
+            if idx in matched_gt:
+                continue
+            if alert["type"] != gt["type"] or alert["entity"] != gt["entity"]:
+                continue
+            gt_start = parse_ts(gt["start_time"])
+            gt_end = parse_ts(gt["end_time"])
+            if intervals_overlap(alert["start_time"], alert["end_time"], gt_start, gt_end):
+                match_idx = idx
+                break
+
+        if match_idx is not None:
+            matched_gt.add(match_idx)
+            tp += 1
+        else:
+            fp += 1
+
+    fn = len(ground_truth) - len(matched_gt)
+    precision = tp / (tp + fp) if (tp + fp) > 0 else 0.0
+    recall = tp / (tp + fn) if (tp + fn) > 0 else 0.0
+    f1 = (2 * precision * recall / (precision + recall)) if (precision + recall) > 0 else 0.0
+
+    return {
+        "tp": tp,
+        "fp": fp,
+        "fn": fn,
+        "precision": precision,
+        "recall": recall,
+        "f1": f1,
+    }
+
+
+def run_sweep(records: list[DnsRecord], ground_truth: list[dict]) -> None:
+    """Evaluate precision/recall tradeoffs across entropy, subdomain length, and beacon jitter settings."""
+    configs = [
+        (2.5, 8, 0.45),
+        (3.2, 12, 0.20),
+        (3.6, 24, 0.08),
+        (4.0, 32, 0.04),
+        (4.5, 45, 0.01),
+    ]
+
+    print("\n=== Threshold Sensitivity Sweep ===")
+    print("| Min Entropy | Min Sub Len | Max Jitter CV | TP | FP | FN | Precision | Recall | F1 |")
+    print("|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
+    for ent, sub_len, cv in configs:
+        alerts = detect_dns_tunneling(records, min_entropy=ent, min_sub_len=sub_len) + detect_c2_beaconing(
+            records, max_cv=cv
+        )
+        m = evaluate(alerts, ground_truth)
+        print(
+            f"| {ent:.1f} bits | {sub_len} chars | {cv:.2f} | "
+            f"{m['tp']} | {m['fp']} | {m['fn']} | "
+            f"{m['precision']:.1%} | {m['recall']:.1%} | {m['f1']:.1%} |"
+        )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="DnsTrace DNS tunneling & C2 beaconing detector")
     parser.add_argument("--log", type=Path, default=Path("data/dns.log"), help="Input DNS log path")
+    parser.add_argument("--key", type=Path, default=Path("data/ground_truth.json"), help="Ground truth JSON path")
     parser.add_argument("--min-entropy", type=float, default=3.6, help="Minimum mean Shannon entropy")
     parser.add_argument("--min-sub-len", type=int, default=24, help="Minimum mean subdomain length")
     parser.add_argument("--max-cv", type=float, default=0.08, help="Maximum beacon inter-arrival jitter CV")
+    parser.add_argument("--sweep", action="store_true", help="Run threshold sensitivity sweep")
     args = parser.parse_args()
 
     t0 = time.perf_counter()
@@ -162,11 +240,22 @@ def main() -> None:
     tun_alerts = detect_dns_tunneling(records, args.min_entropy, args.min_sub_len)
     bcn_alerts = detect_c2_beaconing(records, max_cv=args.max_cv)
     elapsed = time.perf_counter() - t0
-    throughput = len(records) / elapsed if elapsed > 0 else 0.0
 
     all_alerts = tun_alerts + bcn_alerts
+    throughput = len(records) / elapsed if elapsed > 0 else 0.0
+
     print(f"Processed {len(records):,} lines in {elapsed:.4f}s ({throughput:,.0f} lines/sec)")
     print(f"Detections: {len(all_alerts)} total ({len(tun_alerts)} dns-tunneling, {len(bcn_alerts)} c2-beaconing)")
+
+    if args.key.exists():
+        ground_truth = json.loads(args.key.read_text(encoding="utf-8"))
+        metrics = evaluate(all_alerts, ground_truth)
+        print(
+            f"Evaluation -> TP: {metrics['tp']} | FP: {metrics['fp']} | FN: {metrics['fn']} | "
+            f"Precision: {metrics['precision']:.1%} | Recall: {metrics['recall']:.1%} | F1: {metrics['f1']:.1%}"
+        )
+        if args.sweep:
+            run_sweep(records, ground_truth)
 
 
 if __name__ == "__main__":
