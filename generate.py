@@ -38,6 +38,13 @@ TUNNEL_DOMAINS = [
     "telemetry-edge.io",
 ]
 
+BEACON_DOMAINS = [
+    "api-telemetry.info",
+    "edge-health.biz",
+    "sync-gateway.co",
+    "cloud-heartbeat.net",
+]
+
 
 def fmt_ts(dt: datetime) -> str:
     return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -83,6 +90,46 @@ def inject_dns_tunneling(
     return events, ground_truth
 
 
+def inject_c2_beaconing(
+    rng: random.Random,
+    base_time: datetime,
+    span_seconds: int,
+    beacon_attacks: int,
+) -> tuple[list[tuple[datetime, str, str, str, str, str]], list[dict]]:
+    """Inject periodic DNS C2 check-ins with low inter-arrival jitter."""
+    events: list[tuple[datetime, str, str, str, str, str]] = []
+    ground_truth: list[dict] = []
+
+    for i in range(1, beacon_attacks + 1):
+        src_ip = INTERNAL_HOSTS[(i + 5) % len(INTERNAL_HOSTS)]
+        c2_domain = BEACON_DOMAINS[(i - 1) % len(BEACON_DOMAINS)]
+        interval_sec = rng.choice([30, 45, 60, 90])
+        beacon_count = rng.randint(20, 35)
+        max_offset = span_seconds - (beacon_count * interval_sec) - 300
+        cursor = base_time + timedelta(seconds=rng.randint(300, max(600, max_offset)))
+
+        beacon_times: list[datetime] = []
+        for _ in range(beacon_count):
+            jitter = rng.choice([-1, 0, 0, 1])
+            cursor += timedelta(seconds=interval_sec + jitter)
+            events.append((cursor, src_ip, DNS_RESOLVER, "A", c2_domain, "NOERROR"))
+            beacon_times.append(cursor)
+
+        ground_truth.append(
+            {
+                "id": f"BCN-{i:03d}",
+                "type": "c2_beaconing",
+                "entity": f"{src_ip}->{c2_domain}",
+                "start_time": fmt_ts(beacon_times[0]),
+                "end_time": fmt_ts(beacon_times[-1]),
+                "interval_sec": interval_sec,
+                "beacon_count": beacon_count,
+            }
+        )
+
+    return events, ground_truth
+
+
 def generate_normal_dns(
     rng: random.Random,
     base_time: datetime,
@@ -122,6 +169,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="DnsTrace synthetic DNS log generator")
     parser.add_argument("--lines", type=int, default=10000, help="Total DNS log lines to generate")
     parser.add_argument("--tunnels", type=int, default=10, help="Number of DNS tunneling campaigns")
+    parser.add_argument("--beacons", type=int, default=8, help="Number of C2 beaconing campaigns")
     parser.add_argument("--seed", type=int, default=42, help="Random seed for reproducibility")
     parser.add_argument("--log-out", type=Path, default=Path("data/dns.log"), help="Output DNS log path")
     parser.add_argument("--key-out", type=Path, default=Path("data/ground_truth.json"), help="Output answer key path")
@@ -132,11 +180,13 @@ def main() -> None:
     span_seconds = 24 * 3600
 
     tun_events, tun_gt = inject_dns_tunneling(rng, base_time, span_seconds, args.tunnels)
-    normal_count = max(0, args.lines - len(tun_events))
+    bcn_events, bcn_gt = inject_c2_beaconing(rng, base_time, span_seconds, args.beacons)
+
+    normal_count = max(0, args.lines - len(tun_events) - len(bcn_events))
     normal_events = generate_normal_dns(rng, base_time, span_seconds, normal_count)
 
-    events = sorted(tun_events + normal_events, key=lambda e: e[0])
-    ground_truth = sorted(tun_gt, key=lambda g: g["start_time"])
+    events = sorted(tun_events + bcn_events + normal_events, key=lambda e: e[0])
+    ground_truth = sorted(tun_gt + bcn_gt, key=lambda g: g["start_time"])
 
     args.log_out.parent.mkdir(parents=True, exist_ok=True)
     with args.log_out.open("w", encoding="utf-8") as f:
@@ -146,7 +196,10 @@ def main() -> None:
     with args.key_out.open("w", encoding="utf-8") as f:
         json.dump(ground_truth, f, indent=2)
 
-    print(f"Generated {len(events):,} lines with {len(ground_truth)} DNS tunnels -> {args.key_out}")
+    print(
+        f"Generated {len(events):,} lines -> {args.log_out} "
+        f"with {len(ground_truth)} attacks ({args.tunnels} TUN, {args.beacons} BCN) -> {args.key_out}"
+    )
 
 
 if __name__ == "__main__":
