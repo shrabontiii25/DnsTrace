@@ -1,4 +1,5 @@
 import argparse
+import csv
 import json
 import math
 import time
@@ -225,6 +226,54 @@ def run_sweep(records: list[DnsRecord], ground_truth: list[dict]) -> None:
         )
 
 
+
+def serialize_alerts(alerts: list[dict]) -> list[dict]:
+    """Convert internal alert dicts into JSON/CSV-ready records with ISO-8601 strings."""
+    serialized: list[dict] = []
+    for idx, alert in enumerate(alerts, start=1):
+        serialized.append(
+            {
+                "alert_id": f"ALT-{idx:03d}",
+                "type": alert["type"],
+                "entity": alert["entity"],
+                "start_time": alert["start_time"].strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "end_time": alert["end_time"].strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "query_count": alert.get("query_count", ""),
+                "avg_entropy": alert.get("avg_entropy", ""),
+                "beacon_count": alert.get("beacon_count", ""),
+                "mean_interval_sec": alert.get("mean_interval_sec", ""),
+                "jitter_cv": alert.get("jitter_cv", ""),
+            }
+        )
+    return serialized
+
+
+
+def export_alerts(alerts: list[dict], out_path: Path, fmt: str) -> None:
+    """Write structured alerts to disk as JSON or CSV."""
+    rows = serialize_alerts(alerts)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    if fmt == "json":
+        out_path.write_text(json.dumps(rows, indent=2), encoding="utf-8")
+    else:
+        fieldnames = [
+            "alert_id",
+            "type",
+            "entity",
+            "start_time",
+            "end_time",
+            "query_count",
+            "avg_entropy",
+            "beacon_count",
+            "mean_interval_sec",
+            "jitter_cv",
+        ]
+        with out_path.open("w", newline="", encoding="utf-8") as f:
+            writer = csv.DictWriter(f, fieldnames=fieldnames)
+            writer.writeheader()
+            writer.writerows(rows)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="DnsTrace DNS tunneling & C2 beaconing detector")
     parser.add_argument("--log", type=Path, default=Path("data/dns.log"), help="Input DNS log path")
@@ -233,6 +282,8 @@ def main() -> None:
     parser.add_argument("--min-sub-len", type=int, default=24, help="Minimum mean subdomain length")
     parser.add_argument("--max-cv", type=float, default=0.08, help="Maximum beacon inter-arrival jitter CV")
     parser.add_argument("--sweep", action="store_true", help="Run threshold sensitivity sweep")
+    parser.add_argument("--alerts-out", type=Path, default=None, help="Optional path to export alerts")
+    parser.add_argument("--alert-format", choices=["json", "csv"], default="json", help="Alert export format")
     args = parser.parse_args()
 
     t0 = time.perf_counter()
@@ -246,6 +297,9 @@ def main() -> None:
 
     print(f"Processed {len(records):,} lines in {elapsed:.4f}s ({throughput:,.0f} lines/sec)")
     print(f"Detections: {len(all_alerts)} total ({len(tun_alerts)} dns-tunneling, {len(bcn_alerts)} c2-beaconing)")
+    if args.alerts_out:
+        export_alerts(all_alerts, args.alerts_out, args.alert_format)
+        print(f"Exported {len(all_alerts)} alerts ({args.alert_format.upper()}) -> {args.alerts_out}")
 
     if args.key.exists():
         ground_truth = json.loads(args.key.read_text(encoding="utf-8"))
