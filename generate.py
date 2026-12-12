@@ -31,9 +31,56 @@ POLL_DOMAINS = [
     "time.cloudflare.com",
 ]
 
+TUNNEL_DOMAINS = [
+    "c2-sync.org",
+    "cdn-metrics.xyz",
+    "ns1-update.net",
+    "telemetry-edge.io",
+]
+
 
 def fmt_ts(dt: datetime) -> str:
     return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def inject_dns_tunneling(
+    rng: random.Random,
+    base_time: datetime,
+    span_seconds: int,
+    tunnel_attacks: int,
+) -> tuple[list[tuple[datetime, str, str, str, str, str]], list[dict]]:
+    """Inject high-entropy encoded subdomain bursts simulating DNS data exfiltration."""
+    events: list[tuple[datetime, str, str, str, str, str]] = []
+    ground_truth: list[dict] = []
+    alphabet = string.ascii_lowercase + string.digits
+
+    for i in range(1, tunnel_attacks + 1):
+        src_ip = INTERNAL_HOSTS[(i - 1) % len(INTERNAL_HOSTS)]
+        base_domain = TUNNEL_DOMAINS[(i - 1) % len(TUNNEL_DOMAINS)]
+        cursor = base_time + timedelta(seconds=rng.randint(300, span_seconds - 1800))
+        query_count = rng.randint(25, 45)
+        qtype = rng.choice(["TXT", "A"])
+
+        query_times: list[datetime] = []
+        for _ in range(query_count):
+            cursor += timedelta(seconds=rng.randint(1, 4))
+            payload_len = rng.randint(36, 52)
+            payload = "".join(rng.choice(alphabet) for _ in range(payload_len))
+            events.append((cursor, src_ip, DNS_RESOLVER, qtype, f"{payload}.{base_domain}", "NOERROR"))
+            query_times.append(cursor)
+
+        ground_truth.append(
+            {
+                "id": f"TUN-{i:03d}",
+                "type": "dns_tunneling",
+                "entity": f"{src_ip}->{base_domain}",
+                "start_time": fmt_ts(query_times[0]),
+                "end_time": fmt_ts(query_times[-1]),
+                "query_count": query_count,
+            }
+        )
+
+    return events, ground_truth
 
 
 def generate_normal_dns(
@@ -54,13 +101,11 @@ def generate_normal_dns(
         roll = rng.random()
 
         if roll < 0.12:
-            # Benign CDN/cloud subdomain with short random hex identifier
             label_len = rng.randint(10, 14)
             label = "".join(rng.choice(hex_chars) for _ in range(label_len))
             domain = f"{label}.{rng.choice(CDN_BASES)}"
             qtype = "A"
         elif roll < 0.18:
-            # Routine OS/certificate polling
             domain = rng.choice(POLL_DOMAINS)
             qtype = "A"
         else:
@@ -76,6 +121,7 @@ def generate_normal_dns(
 def main() -> None:
     parser = argparse.ArgumentParser(description="DnsTrace synthetic DNS log generator")
     parser.add_argument("--lines", type=int, default=10000, help="Total DNS log lines to generate")
+    parser.add_argument("--tunnels", type=int, default=10, help="Number of DNS tunneling campaigns")
     parser.add_argument("--seed", type=int, default=42, help="Random seed for reproducibility")
     parser.add_argument("--log-out", type=Path, default=Path("data/dns.log"), help="Output DNS log path")
     parser.add_argument("--key-out", type=Path, default=Path("data/ground_truth.json"), help="Output answer key path")
@@ -85,8 +131,12 @@ def main() -> None:
     base_time = datetime(2026, 12, 12, 0, 0, 0, tzinfo=timezone.utc)
     span_seconds = 24 * 3600
 
-    events = generate_normal_dns(rng, base_time, span_seconds, args.lines)
-    events.sort(key=lambda e: e[0])
+    tun_events, tun_gt = inject_dns_tunneling(rng, base_time, span_seconds, args.tunnels)
+    normal_count = max(0, args.lines - len(tun_events))
+    normal_events = generate_normal_dns(rng, base_time, span_seconds, normal_count)
+
+    events = sorted(tun_events + normal_events, key=lambda e: e[0])
+    ground_truth = sorted(tun_gt, key=lambda g: g["start_time"])
 
     args.log_out.parent.mkdir(parents=True, exist_ok=True)
     with args.log_out.open("w", encoding="utf-8") as f:
@@ -94,9 +144,9 @@ def main() -> None:
             f.write(f"{fmt_ts(dt)} {src} {dst} {qtype} {domain} {rcode}\n")
 
     with args.key_out.open("w", encoding="utf-8") as f:
-        json.dump([], f, indent=2)
+        json.dump(ground_truth, f, indent=2)
 
-    print(f"Generated {len(events):,} normal DNS lines -> {args.log_out}")
+    print(f"Generated {len(events):,} lines with {len(ground_truth)} DNS tunnels -> {args.key_out}")
 
 
 if __name__ == "__main__":
